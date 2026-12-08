@@ -19,7 +19,8 @@
  * download of that wheel. Unfinished downloads are kept beside the runtime
  * and resumed by the next attempt; Cancel and Retry no longer start a 3 GB
  * wheel from zero. No new hosts are contacted: the URLs come from uv.lock
- * (or the regional mirror the user chose or the Auto speed check picked).
+ * (or the regional mirror the user chose or the Auto speed check picked),
+ * and for the torch overlays from the same PyTorch index page uv reads.
  */
 
 import { createHash } from 'node:crypto';
@@ -187,6 +188,104 @@ export function planWheelPrefetch(
     if (candidates.length === 1 && (only!.size === 0 || only!.size >= minBytes)) plan.push(only!);
   }
   return plan;
+}
+
+/**
+ * The one wheel a PEP 503 index page lists for `name==version` on this host,
+ * or null when none or several match. PyTorch's index carries each wheel's
+ * sha256 in the link fragment and publishes no size, which is measured later.
+ * Used for the torch overlays (CPU, cu126, ROCm) that `uv pip install` takes
+ * from an index rather than the lock; uv would otherwise download them over
+ * one connection with no byte progress.
+ */
+export function indexWheel(
+  html: string,
+  pageUrl: string,
+  name: string,
+  version: string,
+  host: WheelHost,
+): LockedWheel | null {
+  const key = normalizeName(name);
+  const matches: LockedWheel[] = [];
+  for (const match of html.matchAll(/href="([^"]+)"/g)) {
+    let url: URL;
+    try {
+      url = new URL(match[1]!.replace(/&amp;/g, '&'), pageUrl);
+    } catch {
+      continue;
+    }
+    const sha256 = /^#sha256=([0-9a-f]{64})$/.exec(url.hash)?.[1];
+    if (!sha256 || url.protocol !== 'https:') continue;
+    url.hash = '';
+    let filename: string;
+    try {
+      filename = decodeURIComponent(url.pathname.split('/').at(-1) ?? '');
+    } catch {
+      continue;
+    }
+    if (!filename.endsWith('.whl')) continue;
+    const [dist, wheelVersion] = filename.split('-');
+    if (normalizeName(dist ?? '') !== key || wheelVersion !== version) continue;
+    if (!wheelMatchesHost(filename, host)) continue;
+    matches.push({ name, version, url: url.href, filename, sha256, size: 0 });
+  }
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/** Largest index page read; PyTorch's torch page is about 150 KB. */
+const INDEX_PAGE_MAX_BYTES = 16 * 1024 ** 2;
+
+/** An HTTPS index page through the same proxy settings uv receives. */
+export function fetchIndexPage(
+  url: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  request: typeof httpsGet = httpsGet,
+): Promise<string> {
+  const agent = new ProxyAgent({ getProxyForUrl: (target) => setupProxyForUrl(target, env) });
+  const fetchPage = (target: string, redirects: number): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const parsed = new URL(target);
+      if (parsed.protocol !== 'https:') {
+        reject(new Error('Index pages require HTTPS'));
+        return;
+      }
+      const req = request(
+        target,
+        { agent, signal, headers: { 'User-Agent': 'VoiceStudio-setup', Accept: 'text/html' } },
+        (response) => {
+          response.on('error', reject);
+          const status = response.statusCode ?? 0;
+          if ([301, 302, 303, 307, 308].includes(status) && response.headers.location) {
+            response.resume();
+            if (redirects >= 5) reject(new Error('Too many redirects'));
+            else resolve(fetchPage(new URL(response.headers.location, target).href, redirects + 1));
+            return;
+          }
+          if (status !== 200) {
+            response.resume();
+            reject(new HttpStatusError(status, parsed.host));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let size = 0;
+          response.setTimeout(IDLE_TIMEOUT_MS, () =>
+            response.destroy(new Error(`No data from ${parsed.host} for 30 s`)),
+          );
+          response.on('data', (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > INDEX_PAGE_MAX_BYTES) response.destroy(new Error('Index page too large'));
+            else chunks.push(chunk);
+          });
+          response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+        },
+      );
+      req.setTimeout(IDLE_TIMEOUT_MS, () =>
+        req.destroy(new Error(`No answer from ${parsed.host} for 30 s`)),
+      );
+      req.on('error', reject);
+    });
+  return fetchPage(url, 0).finally(() => agent.destroy());
 }
 
 /** Point the given locked artifact URLs at local files; nothing else changes. */

@@ -14,6 +14,7 @@ import {
   RangeUnsupportedError,
   downloadSegmented,
   httpsRangeTransport,
+  indexWheel,
   localizeLockUrls,
   lockedWheels,
   parseDryRun,
@@ -150,6 +151,52 @@ describe('locked wheel planning (#3411)', () => {
     expect(prefetchConnections('1')).toBe(1);
     expect(prefetchConnections('64')).toBe(16);
     expect(prefetchConnections('nope')).toBe(8);
+  });
+});
+
+describe('torch overlay wheels from an index page', () => {
+  const sha = (c: string) => c.repeat(64);
+  const base = 'https://download-r2.pytorch.org/whl/cu126/';
+  const page = [
+    `<a href="${base}torch-2.10.0%2Bcu126-cp311-cp311-win_amd64.whl#sha256=${sha('a')}">x</a>`,
+    `<a href="${base}torch-2.10.0%2Bcu126-cp312-cp312-win_amd64.whl#sha256=${sha('b')}">x</a>`,
+    `<a href="${base}torch-2.10.0%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=${sha('c')}">x</a>`,
+    `<a href="${base}torch-2.9.0%2Bcu126-cp311-cp311-win_amd64.whl#sha256=${sha('d')}">x</a>`,
+    `<a href="${base}torchvision-0.25.0%2Bcu126-cp311-cp311-win_amd64.whl#sha256=${sha('e')}">x</a>`,
+  ].join('\n');
+  const windows = { platform: 'win32' as const, arch: 'x64', pythonMinor: 11 };
+
+  it('picks the pinned version for this interpreter and platform, with its index hash', () => {
+    expect(
+      indexWheel(
+        page,
+        'https://download.pytorch.org/whl/cu126/torch/',
+        'torch',
+        '2.10.0+cu126',
+        windows,
+      ),
+    ).toEqual({
+      name: 'torch',
+      version: '2.10.0+cu126',
+      url: `${base}torch-2.10.0%2Bcu126-cp311-cp311-win_amd64.whl`,
+      filename: 'torch-2.10.0+cu126-cp311-cp311-win_amd64.whl',
+      sha256: sha('a'),
+      size: 0,
+    });
+    expect(
+      indexWheel(page, base, 'torch', '2.10.0+cu126', { ...windows, platform: 'linux' })?.sha256,
+    ).toBe(sha('c'));
+  });
+
+  it('leaves the wheel to uv when no single verifiable HTTPS match exists', () => {
+    expect(
+      indexWheel(page, base, 'torch', '2.10.0+cu126', { ...windows, pythonMinor: 10 }),
+    ).toBeNull();
+    expect(indexWheel(page + page, base, 'torch', '2.10.0+cu126', windows)).toBeNull();
+    const unhashed = page.replace(/#sha256=[0-9a-f]+/g, '');
+    expect(indexWheel(unhashed, base, 'torch', '2.10.0+cu126', windows)).toBeNull();
+    const plain = page.replaceAll('https://', 'http://');
+    expect(indexWheel(plain, base, 'torch', '2.10.0+cu126', windows)).toBeNull();
   });
 });
 

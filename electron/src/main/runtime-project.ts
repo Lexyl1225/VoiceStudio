@@ -49,11 +49,14 @@ import {
 import { scrubText } from '../shared/utils/scrub';
 import {
   clearPrefetchedWheels,
+  fetchIndexPage,
   httpsRangeTransport,
+  indexWheel,
   localizeLockUrls,
   planWheelPrefetch,
   prefetchConnections,
   prefetchWheels,
+  type LockedWheel,
 } from './wheel-prefetch';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -70,6 +73,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // The web UI is not staged: the backend serves it straight from the app's
 // resources via OMNIVOICE_FRONTEND_DIST, so it always matches this version.
@@ -1386,6 +1390,76 @@ async function prefetchLockedWheels(
 }
 
 /**
+ * Free space kept for uv to unpack an overlay wheel after it is fetched; the
+ * unpacked cu126 torch is roughly twice its 2.4 GB wheel. With less, uv
+ * downloads the overlay itself and streams it straight into place.
+ */
+export const OVERLAY_UNPACK_RESERVE_BYTES = 6 * 1024 ** 3;
+
+/**
+ * The torch overlays (CPU, cu126, ROCm) are `uv pip install` runs against a
+ * PyTorch index, outside the lock. uv downloads such a wheel over a single
+ * connection and prints no byte progress when piped, so the cu126 wheel showed
+ * "0 KB of ~2.4 GB" for its whole download. Fetch each large pinned wheel with
+ * the multi-connection prefetcher first (live byte progress, resumable, sha256
+ * from the same index page uv reads) and return the arguments with those pins
+ * replaced by the verified local files. Null leaves the install to uv as before.
+ */
+export async function localizeOverlayPins(
+  args: readonly string[],
+  index: string,
+  project: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  { log = () => {}, transfer }: MirrorReporter = {},
+): Promise<string[] | null> {
+  const connections = prefetchConnections();
+  if (connections < 2) return null;
+  // The venv records the interpreter that picks the wheel's cp3XX tag.
+  const cfg = await readFile(join(project, '.venv', 'pyvenv.cfg'), 'utf8').catch(() => '');
+  const minor = /^version(?:_info)?\s*=\s*3\.(\d+)/m.exec(cfg)?.[1];
+  if (!minor) return null;
+  const host = { platform: process.platform, arch: process.arch, pythonMinor: Number(minor) };
+  const base = index.replace(/\/+$/, '');
+  const planned = new Map<string, LockedWheel>();
+  for (const arg of args) {
+    const pin = /^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)$/.exec(arg);
+    if (!pin) continue;
+    const page = `${base}/${pin[1]!.toLowerCase().replace(/[-_.]+/g, '-')}/`;
+    const html = await fetchIndexPage(page, env, signal).catch(() => '');
+    signal.throwIfAborted();
+    const wheel = html ? indexWheel(html, page, pin[1]!, pin[2]!, host) : null;
+    if (wheel) planned.set(arg, wheel);
+  }
+  if (!planned.size) return null;
+  const { transport, probeSize, close } = httpsRangeTransport(env);
+  let local: Map<string, string>;
+  try {
+    local = await prefetchWheels([...planned.values()], {
+      dir: runtimeWheelPrefetchDir(project),
+      connections,
+      transport,
+      probeSize,
+      signal,
+      reserveBytes: OVERLAY_UNPACK_RESERVE_BYTES,
+      log,
+      transfer,
+    });
+  } finally {
+    close();
+  }
+  let localized = false;
+  const result = args.map((arg) => {
+    const wheel = planned.get(arg);
+    const fileUrl = wheel && local.get(wheel.url);
+    if (!fileUrl) return arg;
+    localized = true;
+    return fileURLToPath(fileUrl);
+  });
+  return localized ? result : null;
+}
+
+/**
  * "Auto" picks a regional PyPI mirror only when a one-wheel speed check finds
  * it clearly faster than files.pythonhosted.org (#3444); otherwise PyPI.
  */
@@ -1942,10 +2016,48 @@ export async function installRuntime(
       signal,
       downloads.log,
     );
+  // A torch overlay from `index`: its large wheel is fetched with live progress
+  // first; if uv rejects that local file, the plain index install runs instead.
+  const installOverlay = async (args: string[], index: string) => {
+    const local = await localizeOverlayPins(args, index, project, env, signal, downloads);
+    let installed = false;
+    if (local) {
+      try {
+        await retryDownload(() => run(uv!, local, project, env));
+        installed = true;
+      } catch (error) {
+        signal.throwIfAborted();
+        downloads.log?.(
+          `uv could not install the downloaded PyTorch wheel (${errorSummary(error)}); letting uv download it instead.`,
+        );
+      }
+    }
+    if (!installed) await retryDownload(() => run(uv!, args, project, env));
+    signal.throwIfAborted();
+    await clearPrefetchedWheels(runtimeWheelPrefetchDir(project));
+  };
   if (cpuTorch) {
-    await retryDownload(() =>
-      run(
-        uv,
+    await installOverlay(
+      [
+        'pip',
+        'install',
+        '--python',
+        runtimePython(project),
+        ...repairPackages
+          .filter((name) => torchPackages.includes(name))
+          .flatMap((name) => ['--reinstall-package', name]),
+        ...CPU_TORCH_PINS,
+        ...CPU_TORCH_ARGS,
+      ],
+      CPU_TORCH_INDEX,
+    );
+  }
+  let legacyFallback = '';
+  // A stale reason from an earlier cu126 attempt must not outlive a switch to any other variant.
+  await rm(join(project, LEGACY_CUDA_FALLBACK_MARKER), { force: true });
+  if (legacyCuda) {
+    try {
+      await installOverlay(
         [
           'pip',
           'install',
@@ -1954,39 +2066,11 @@ export async function installRuntime(
           ...repairPackages
             .filter((name) => torchPackages.includes(name))
             .flatMap((name) => ['--reinstall-package', name]),
-          ...CPU_TORCH_PINS,
-          ...CPU_TORCH_ARGS,
+          ...LEGACY_CUDA_PINS,
+          ...LEGACY_CUDA_ARGS,
         ],
-        project,
-        env,
-      ),
-    );
-    signal.throwIfAborted();
-  }
-  let legacyFallback = '';
-  // A stale reason from an earlier cu126 attempt must not outlive a switch to any other variant.
-  await rm(join(project, LEGACY_CUDA_FALLBACK_MARKER), { force: true });
-  if (legacyCuda) {
-    try {
-      await retryDownload(() =>
-        run(
-          uv,
-          [
-            'pip',
-            'install',
-            '--python',
-            runtimePython(project),
-            ...repairPackages
-              .filter((name) => torchPackages.includes(name))
-              .flatMap((name) => ['--reinstall-package', name]),
-            ...LEGACY_CUDA_PINS,
-            ...LEGACY_CUDA_ARGS,
-          ],
-          project,
-          env,
-        ),
+        LEGACY_CUDA_INDEX,
       );
-      signal.throwIfAborted();
       const verdict = parseLegacyCudaProbe(
         await run(runtimePython(project), ['-c', LEGACY_CUDA_PROBE], project, env, {
           timeoutMs: CANARY_TIMEOUT_MS,
@@ -2005,28 +2089,23 @@ export async function installRuntime(
       downloads.log?.(
         `Legacy NVIDIA CUDA 12.6 build rejected (${legacyFallback}); using the CPU build.`,
       );
-      await retryDownload(() =>
-        run(
-          uv!,
-          [
-            'pip',
-            'install',
-            '--python',
-            runtimePython(project),
-            '--reinstall-package',
-            'torch',
-            '--reinstall-package',
-            'torchaudio',
-            '--reinstall-package',
-            'torchvision',
-            ...CPU_TORCH_PINS,
-            ...CPU_TORCH_ARGS,
-          ],
-          project,
-          env,
-        ),
+      await installOverlay(
+        [
+          'pip',
+          'install',
+          '--python',
+          runtimePython(project),
+          '--reinstall-package',
+          'torch',
+          '--reinstall-package',
+          'torchaudio',
+          '--reinstall-package',
+          'torchvision',
+          ...CPU_TORCH_PINS,
+          ...CPU_TORCH_ARGS,
+        ],
+        CPU_TORCH_INDEX,
       );
-      signal.throwIfAborted();
       await writeFile(join(project, LEGACY_CUDA_FALLBACK_MARKER), legacyFallback);
     }
   }
@@ -2036,21 +2115,11 @@ export async function installRuntime(
     );
     signal.throwIfAborted();
   } else if (torch.variant === 'rocm') {
-    await retryDownload(() =>
-      run(
-        uv,
-        [
-          'pip',
-          'install',
-          '--python',
-          runtimePython(project),
-          ...rocmTorchInstallArgs(process.env.OMNIVOICE_TORCH_INDEX || ROCM_TORCH_INDEX),
-        ],
-        project,
-        env,
-      ),
+    const rocmIndex = process.env.OMNIVOICE_TORCH_INDEX || ROCM_TORCH_INDEX;
+    await installOverlay(
+      ['pip', 'install', '--python', runtimePython(project), ...rocmTorchInstallArgs(rocmIndex)],
+      rocmIndex,
     );
-    signal.throwIfAborted();
   }
   await ensureCudnn8Compat(uv, project, run, env, signal, legacyFallback ? 'cpu' : torch.variant);
   signal.throwIfAborted();

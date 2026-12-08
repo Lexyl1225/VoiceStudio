@@ -1406,7 +1406,12 @@ from download-r2.pytorch.org over 8 connections` and how long it took. If a
 server refuses byte ranges or the download fails, the log says so and uv
 downloads that file as before. The files wait in the runtime's `.wheel-prefetch`
 folder and are deleted once the dependency install succeeds, including the
-partial parts of any file that fell back to uv's own download. Set `OMNIVOICE_SETUP_CONNECTIONS`
+partial parts of any file that fell back to uv's own download. The PyTorch
+builds setup installs on top of the lock (the CPU build, the CUDA 12.6 build for
+GTX 900/1000 cards and the Linux ROCm build) work the same way: setup reads the
+wheel and its sha256 from the same PyTorch index page uv uses, fetches it over
+several connections with live byte progress, and hands uv the checked file. If
+uv cannot install that file, uv downloads the build itself as before. Set `OMNIVOICE_SETUP_CONNECTIONS`
 to change the number of connections (up to 16), or to `1` to turn this off.
 
 **What Cancel keeps:** every file that finished downloading stays in the
