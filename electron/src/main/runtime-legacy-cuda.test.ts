@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -25,6 +27,7 @@ import {
   runtimeCompatible,
   runtimeReady,
 } from './runtime-project';
+import { PREFETCH_MIN_BYTES, fetchIndexPage, httpsRangeTransport } from './wheel-prefetch';
 
 const hoisted = vi.hoisted(() => ({ legacy: { legacy: true, reason: 'test' } }));
 vi.mock('./runtime-download', () => ({ downloadRuntimeInstaller: vi.fn() }));
@@ -32,6 +35,14 @@ vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
   statfs: vi.fn(async () => ({ bavail: 100 * 1024 ** 3, bsize: 1 })),
 }));
+vi.mock('./wheel-prefetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./wheel-prefetch')>();
+  return {
+    ...actual,
+    fetchIndexPage: vi.fn(),
+    httpsRangeTransport: vi.fn(actual.httpsRangeTransport),
+  };
+});
 vi.mock('../../scripts/torch-variant.mjs', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../scripts/torch-variant.mjs')>()),
   nvidiaDriverPresent: () => true,
@@ -180,6 +191,8 @@ beforeEach(() => {
     vi.fn(async () => ({ ok: true })),
   );
   vi.stubEnv('OMNIVOICE_TORCH_VARIANT', '');
+  // No test reaches a real index: the overlay prefetch is opt-in per test.
+  vi.mocked(fetchIndexPage).mockRejectedValue(new Error('offline'));
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -411,5 +424,106 @@ describe('non-blocking GPU probe', () => {
     expect(start.indexOf('await primeTorchVariantProbe()')).toBeLessThan(
       start.indexOf('resolveTorchVariant'),
     );
+  });
+});
+
+describe('legacy CUDA wheel download progress', () => {
+  // uv printed no bytes for the 2.4 GB cu126 wheel, so setup sat at "0 KB" for
+  // its whole download. The shell now fetches it with live progress first.
+  const data = Buffer.alloc(PREFETCH_MIN_BYTES + 5, 7);
+  const digest = createHash('sha256').update(data).digest('hex');
+  const filename = 'torch-2.10.0+cu126-cp311-cp311-manylinux_2_28_x86_64.whl';
+  const wheelUrl = `https://download-r2.pytorch.org/whl/cu126/${encodeURIComponent(filename)}`;
+
+  function serveTorch() {
+    vi.mocked(fetchIndexPage).mockImplementation(async (url) => {
+      if (url !== `${LEGACY_CUDA_INDEX}/torch/`) throw new Error('404');
+      return `<a href="${wheelUrl}#sha256=${digest}">${filename}</a>`;
+    });
+    vi.mocked(httpsRangeTransport).mockReturnValue({
+      transport: async (_url, start, end) =>
+        (async function* () {
+          yield data.subarray(start, end + 1);
+        })(),
+      probeSize: async () => data.length,
+      close: () => undefined,
+    });
+  }
+  const venvRunner = (project: string, rejectLocal = false) => {
+    const base = runner(project, probeLine(true));
+    return vi.fn(async (command: string, args: string[], cwd?: string) => {
+      const result = await base(command, args, cwd);
+      await writeFile(
+        join(project, '.venv', 'pyvenv.cfg'),
+        'home = managed\nversion_info = 3.11\n',
+      );
+      if (rejectLocal && args.some((arg) => arg.endsWith('.whl')))
+        throw new Error('not a valid wheel');
+      return result;
+    });
+  };
+
+  it('hands uv the verified local wheel and reports its bytes', async () => {
+    serveTorch();
+    const { bundle, project } = await fixture();
+    const run = venvRunner(project);
+    const transfer = vi.fn();
+    await installRuntime(
+      bundle,
+      project,
+      'uv',
+      run,
+      new AbortController().signal,
+      undefined,
+      'global',
+      {
+        transfer,
+      },
+    );
+    const installs = pipInstalls(run);
+    expect(installs).toHaveLength(1);
+    expect(installs[0]).not.toContain(LEGACY_CUDA_PINS[0]);
+    expect(installs[0]).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/torch-2\.10\.0\+cu126-cp311-cp311-manylinux_2_28_x86_64\.whl$/),
+      ]),
+    );
+    expect(installs[0]).toEqual(
+      expect.arrayContaining([...LEGACY_CUDA_PINS.slice(1), ...LEGACY_CUDA_ARGS]),
+    );
+    expect(transfer).toHaveBeenLastCalledWith('torch', data.length, data.length);
+    expect(existsSync(join(project, '..', '.wheel-prefetch'))).toBe(false);
+    expect(await readFile(join(project, '.runtime-torch'), 'utf8')).toBe('cu126');
+  });
+
+  it('lets uv download the wheel itself when it rejects the local copy', async () => {
+    serveTorch();
+    const { bundle, project } = await fixture();
+    const run = venvRunner(project, true);
+    const log = vi.fn();
+    await installRuntime(
+      bundle,
+      project,
+      'uv',
+      run,
+      new AbortController().signal,
+      undefined,
+      'global',
+      {
+        log,
+      },
+    );
+    const installs = pipInstalls(run);
+    expect(installs).toHaveLength(2);
+    expect(installs[1]).toEqual([
+      'pip',
+      'install',
+      '--python',
+      runtimePython(project),
+      ...LEGACY_CUDA_PINS,
+      ...LEGACY_CUDA_ARGS,
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('letting uv download it instead'));
+    expect(await readFile(join(project, '.runtime-torch'), 'utf8')).toBe('cu126');
   });
 });

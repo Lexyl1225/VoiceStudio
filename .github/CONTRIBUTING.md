@@ -676,7 +676,9 @@ test-only PR. Docker Hub overview edits still publish through the small
     regional mirror the user chose or the Auto region selected (including a
     hash-preserving PyPI failover after a confirmed transient origin failure), including the
     parallel multi-connection wheel prefetch
-    (`electron/src/main/wheel-prefetch.ts`; owner-approved 2026-10-27); the
+    (`electron/src/main/wheel-prefetch.ts`; owner-approved 2026-10-27), which
+    also fetches the PyTorch overlay wheels (CPU, CUDA 12.6, Linux ROCm) and
+    their index pages from the same PyTorch index uv installs them from; the
     Auto region's speed check, which reads the start of one locked wheel from
     files.pythonhosted.org and mirrors.aliyun.com (one ranged request each,
     timed out, no retries) and keeps PyPI on any doubt
